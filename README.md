@@ -58,6 +58,23 @@ To let Claude run longer without prompts in a cloud session, choose **Auto**
 in the permission mode dropdown next to the prompt box. That option appears
 only if your organization allows it.
 
+## Invariants
+
+An invariant is one plain-language sentence saying what must always, or never,
+be true of the changed behavior. For example:
+
+- A non-admin can never change another person's profile.
+- Importing the same file twice never creates duplicate records.
+- A failed save always leaves the previous data unchanged.
+
+The orchestrator (or the workflow's planner) writes them, so the agent writing
+the code does not set the rules it is judged by. The implementer writes a test
+for each one, and the reviewer checks each one independently. You can also
+state your own when you describe a task.
+
+This is testing, not proof, and it is only as good as the invariants written. A
+rule that nobody wrote down may not be checked.
+
 ## Safety model
 
 Long unattended runs are safe because of layers that do not depend on Claude

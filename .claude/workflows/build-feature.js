@@ -31,8 +31,9 @@ const PLAN_SCHEMA = {
           goal: { type: 'string' },
           files: { type: 'array', items: { type: 'string' } },
           done_when: { type: 'string' },
+          invariants: { type: 'array', items: { type: 'string' } },
         },
-        required: ['title', 'goal', 'files', 'done_when'],
+        required: ['title', 'goal', 'files', 'done_when', 'invariants'],
       },
     },
     open_questions: { type: 'array', items: { type: 'string' } },
@@ -79,8 +80,20 @@ const REVIEW_SCHEMA = {
         required: ['location', 'problem', 'blocking'],
       },
     },
+    invariant_checks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string' },
+          status: { type: 'string', enum: ['tested', 'untested', 'violated', 'not_testable'] },
+          evidence: { type: 'string' },
+        },
+        required: ['id', 'status', 'evidence'],
+      },
+    },
   },
-  required: ['verdict', 'findings'],
+  required: ['verdict', 'findings', 'invariant_checks'],
 }
 
 // ---- Plan ----
@@ -90,6 +103,11 @@ const plan = await agent(
     `Task: ${task}\n\n` +
     `Each unit needs a title, a goal, the files it will touch, and a concrete "done when" condition. ` +
     `Prefer fewer, larger units over many tiny ones, and use at most ${MAX_UNITS}. ` +
+    `Give each unit its invariants: plain-language sentences, each saying what must always, or never, be true ` +
+    `of the changed behavior. Make them specific, falsifiable, and about observable behavior. Take them from ` +
+    `the task and the repository's own docs and code; do not invent them. Cover permissions, data integrity, ` +
+    `and failure cases where relevant. Use an empty list when nothing applies, and put a rule you are unsure ` +
+    `of in open_questions instead. ` +
     `Do not edit any files. List anything genuinely ambiguous in open_questions rather than guessing.`,
   { label: 'plan', schema: PLAN_SCHEMA, agentType: 'Plan' },
 )
@@ -104,6 +122,23 @@ if (units.length > MAX_UNITS) {
 }
 const skippedUnits = plan.units.slice(units.length).map(u => u.title)
 
+// Only units that actually run contribute invariants. Ids are stable for the
+// whole run, so the implementer, the reviewer, and the result all agree.
+const invariants = []
+const unitInvariants = units.map(unit =>
+  (unit.invariants || []).map(statement => {
+    const invariant = { id: `I${invariants.length + 1}`, unit: unit.title, statement }
+    invariants.push(invariant)
+    return invariant
+  }),
+)
+
+// A prompt section listing invariants, or nothing when there are none.
+function invariantSection(heading, list) {
+  if (!list.length) return ''
+  return `\n\n${heading}\n${list.map(i => `- ${i.id}: ${i.statement}`).join('\n')}`
+}
+
 // ---- Implement ----
 // Units run in order, not in parallel, because they share one working tree.
 phase('Implement')
@@ -115,7 +150,11 @@ for (const [i, unit] of units.entries()) {
       `Unit: ${unit.title}\n` +
       `Goal: ${unit.goal}\n` +
       `Files: ${unit.files.join(', ')}\n` +
-      `Done when: ${unit.done_when}`,
+      `Done when: ${unit.done_when}` +
+      invariantSection(
+        'Invariants for this unit. Write a test for each that would fail if it were broken:',
+        unitInvariants[i],
+      ),
     { label: `implement:${unit.title}`, agentType: 'implementer' },
   )
   implementation.push({ unit: unit.title, report: report || 'Agent returned no report.' })
@@ -129,11 +168,29 @@ async function verify(round) {
     () => agent('Run the project checks and report the results.', {
       label: `tests:round-${round}`, phase: 'Verify', schema: TEST_SCHEMA, agentType: 'test-runner',
     }),
-    () => agent(`Review the uncommitted changes in this repository. The stated task was: ${task}`, {
-      label: `review:round-${round}`, phase: 'Verify', schema: REVIEW_SCHEMA, agentType: 'reviewer',
-    }),
+    () => agent(
+      `Review the uncommitted changes in this repository. The stated task was: ${task}` +
+        invariantSection(
+          'These invariants are requirements. Return one invariant_checks entry for each id:',
+          invariants,
+        ),
+      { label: `review:round-${round}`, phase: 'Verify', schema: REVIEW_SCHEMA, agentType: 'reviewer' },
+    ),
   ])
   return { tests, review }
+}
+
+// One status per planned invariant. An id the reviewer skipped is 'not_checked';
+// if it reported an id more than once, the worst status wins.
+const WORST_FIRST = ['violated', 'untested', 'not_testable', 'tested']
+function invariantResults(review) {
+  const checks = (review && review.invariant_checks) || []
+  return invariants.map(invariant => {
+    const [worst] = checks
+      .filter(c => c.id === invariant.id)
+      .sort((a, b) => WORST_FIRST.indexOf(a.status) - WORST_FIRST.indexOf(b.status))
+    return { ...invariant, status: worst ? worst.status : 'not_checked', evidence: worst ? worst.evidence : '' }
+  })
 }
 
 function blockers(result) {
@@ -150,6 +207,11 @@ function blockers(result) {
     for (const f of result.review.findings.filter(f => f.blocking)) {
       out.push(`Review finding at ${f.location}: ${f.problem}${f.trigger ? ` Trigger: ${f.trigger}` : ''}`)
     }
+    for (const i of invariantResults(result.review)) {
+      if (i.status === 'violated' || i.status === 'untested') {
+        out.push(`Invariant ${i.id} is ${i.status}: ${i.statement} Evidence: ${i.evidence}`)
+      }
+    }
   }
   return out
 }
@@ -157,15 +219,20 @@ function blockers(result) {
 let round = 1
 let result = await verify(round)
 let open = blockers(result)
+const fixReports = []
 
 while (open.length && round <= MAX_FIX_ROUNDS) {
   log(`Round ${round}: ${open.length} blocking item(s); sending them to an implementer.`)
-  await agent(
+  const report = await agent(
     `Fix these blocking problems in the uncommitted changes. Fix the code, not the tests, ` +
-      `unless a test itself is the thing that is wrong.\n\n` +
-      `Overall task: ${task}\n\nProblems:\n- ${open.join('\n- ')}`,
+      `unless a test itself is the thing that is wrong.` +
+      (invariants.length ? ` Where an invariant is untested, add the missing test.` : '') +
+      `\n\n` +
+      `Overall task: ${task}\n\nProblems:\n- ${open.join('\n- ')}` +
+      invariantSection('Keep every one of these invariants true:', invariants),
     { label: `fix:round-${round}`, phase: 'Fix', agentType: 'implementer' },
   )
+  fixReports.push({ round, report: report || 'Agent returned no report.' })
   round += 1
   result = await verify(round)
   open = blockers(result)
@@ -175,14 +242,28 @@ if (open.length) {
   log(`Stopped after ${MAX_FIX_ROUNDS} fix round(s) with ${open.length} blocking item(s) still open.`)
 }
 
+// A missing entry is not something an implementer can fix, so it stays out of the
+// fix loop, but the change cannot be called ready while one is unchecked.
+const invariantReport = invariantResults(result.review)
+const unchecked = invariantReport.filter(i => i.status === 'not_checked')
+if (unchecked.length) {
+  log(`The reviewer returned no result for invariant(s) ${unchecked.map(i => i.id).join(', ')}.`)
+}
+const notTestable = invariantReport.filter(i => i.status === 'not_testable')
+if (notTestable.length) {
+  log(`No test covers invariant(s) ${notTestable.map(i => i.id).join(', ')}: the reviewer marked them not testable.`)
+}
+
 return {
-  status: open.length ? 'needs_attention' : 'ready_to_commit',
+  status: open.length || unchecked.length ? 'needs_attention' : 'ready_to_commit',
   task,
   units_implemented: implementation,
+  fix_reports: fixReports,
   units_skipped: skippedUnits,
   open_questions: plan.open_questions,
   verify_rounds: round,
   checks_not_configured: result.tests ? result.tests.not_configured : [],
   blocking_items: open,
+  invariants: invariantReport,
   non_blocking_findings: result.review ? result.review.findings.filter(f => !f.blocking) : [],
 }
