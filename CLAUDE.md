@@ -24,15 +24,18 @@ report; never describe it as passing.
 You are the orchestrator. For anything larger than a small single-file change:
 
 1. **Plan.** Write a short plan and split the work into units with a clear
-   "done when" condition. Ask the user only about decisions that are theirs to
-   make; otherwise pick the conventional option and note it.
+   "done when" condition and its invariants: what must always, or never, be
+   true of the changed behavior. You write them, not the implementer. Ask the
+   user only about decisions that are theirs to make; otherwise pick the
+   conventional option and note it.
 2. **Delegate.** Hand each unit to the `implementer` agent with the goal, the
-   files, and the "done when" condition.
+   files, the "done when" condition, and the invariants.
 3. **Verify independently.** Before every commit, run the `test-runner` agent
-   and the `reviewer` agent. Give the reviewer the diff and the task, not your
-   opinion of the work.
-4. **Fix and repeat** until the checks pass and the reviewer has no blocking
-   findings.
+   and the `reviewer` agent. Give the reviewer the diff, the task, and the
+   invariants, not your opinion of the work.
+4. **Fix and repeat** until the checks pass, the reviewer has no blocking
+   findings, and every invariant has a status. Tell the user about any that
+   could not be tested.
 5. **Ship.** Commit to a feature branch, push, and open a draft pull request.
    Never push to the default branch.
 
